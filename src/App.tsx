@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { useDeviceStore, applySavedSettingsToDevice } from './store/useDeviceStore';
+import { useState, useEffect, useRef } from 'react';
+import { useDeviceStore, syncAndApplySavedSettings } from './store/useDeviceStore';
 import { Loader2, Check } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 
@@ -38,6 +38,7 @@ function App() {
   const [connectionSuccess, setConnectionSuccess] = useState(false);
   const [logs, setLogs] = useState<string[]>([]);
   const [statusMsg, setStatusMsg] = useState('Connect your earbuds to begin');
+  const connectingRef = useRef(false);
 
   const parseAndInjectPDU = (hexStr: string) => {
     try {
@@ -63,13 +64,14 @@ function App() {
   };
 
   const connectDevice = async () => {
-    if (useDeviceStore.getState().connected || isInitializing) {
+    if (useDeviceStore.getState().connected || connectingRef.current) {
       return;
     }
     if (!window.api || !window.api.startDaemon) {
       setStatusMsg("Electron API missing. Please restart the app.");
       return;
     }
+    connectingRef.current = true;
     setIsInitializing(true);
     setStatusMsg('Connecting...');
 
@@ -87,19 +89,22 @@ function App() {
         });
 
         await window.api.motoCommand({ op: "info" });
-        await window.api.motoCommand({ op: "sync" });
         await window.api.motoCommand({ op: "battery" });
-        await applySavedSettingsToDevice();
+        await syncAndApplySavedSettings({ allowHiResChange: true, applyEq: true });
         
         setTimeout(() => {
+          connectingRef.current = false;
           setIsInitializing(false);
           setConnected(true);
-        }, 1200);
+        }, 500);
       } else {
+        connectingRef.current = false;
+        setIsInitializing(false);
         setStatusMsg(`Failed: ${daemonRes.message}`);
         disconnect();
       }
     } catch (err: any) {
+      connectingRef.current = false;
       setStatusMsg(`Connection error: ${err.message}`);
       disconnect();
       setIsInitializing(false);
@@ -141,14 +146,16 @@ function App() {
              if (data.anc_raw) parseAndInjectPDU(data.anc_raw);
              if (data.hires_raw) parseAndInjectPDU(data.hires_raw);
              if (data.game_raw) parseAndInjectPDU(data.game_raw);
+             if (data.volboost_raw) parseAndInjectPDU(data.volboost_raw);
              if (data.inear_raw) parseAndInjectPDU(data.inear_raw);
              if (data.gestures_raw) parseAndInjectPDU(data.gestures_raw);
           } else if (payload.type === 'status') {
              if (payload.status === 'connected' && useDeviceStore.getState().reconnectStatus !== 'idle') {
                 useDeviceStore.getState().setReconnectStatus('success');
                 setTimeout(() => useDeviceStore.getState().setReconnectStatus('idle'), 2000);
-                window.api.motoCommand({ op: 'sync' });
-                applySavedSettingsToDevice();
+                // After a reconnect (e.g., LDAC codec reboot), sync state and re-apply only
+                // non-disruptive diffs. Never trigger another Hi-Res bounce on reconnect.
+                syncAndApplySavedSettings({ allowHiResChange: false, applyEq: false });
              }
           } else if (payload.type === 'error') {
              console.error("Daemon error:", payload.message);

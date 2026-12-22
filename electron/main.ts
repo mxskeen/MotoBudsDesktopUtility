@@ -73,15 +73,8 @@ function createWindow() {
     }
   });
 
-  mainWindow.webContents.on('did-finish-load', () => {
-    if (shouldAutoConnect) {
-      setTimeout(() => {
-        if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
-          mainWindow.webContents.send('trigger-connect');
-        }
-      }, 500);
-    }
-  });
+  // Initial --connect launch flag is handled once in the renderer via getLaunchFlags().
+  // Subsequent --connect triggers arrive through the second-instance handler above.
 
   mainWindow.on('close', (event) => {
     if (minimizeToTray && !isQuitting) {

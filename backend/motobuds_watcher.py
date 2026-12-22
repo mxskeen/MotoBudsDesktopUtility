@@ -59,11 +59,17 @@ def get_user_session_env():
         env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
     return env
 
-def trigger_app_connect(mac, name):
+TRIGGER_COOLDOWN_SECONDS = 10
+
+def trigger_app_connect(mac, name, still_connected_fn=None):
     """Wait for Bluetooth services to settle, then launch or signal the app with --hidden and --connect."""
     logging.info(f"Moto Buds detected connected: {mac} ({name}). Scheduling app launch/connect...")
     # Allow 1.5s for BlueZ profiles and RFCOMM socket to become ready
     time.sleep(1.5)
+
+    if still_connected_fn and not still_connected_fn():
+        logging.info(f"Moto Buds ({mac}) disconnected during settle delay; skipping app launch.")
+        return
     
     app_bin = find_app_binary()
     logging.info(f"Launching app via {app_bin} --hidden --connect")
@@ -89,7 +95,23 @@ class MotoBudsWatcher:
         self.bus = dbus.SystemBus()
         self.device_names = {}
         self.device_connected = {}
+        self.last_trigger_time = {}
         self._lock = threading.Lock()
+
+    def _schedule_trigger(self, path, mac, name):
+        now = time.monotonic()
+        with self._lock:
+            last = self.last_trigger_time.get(mac, 0.0)
+            if now - last < TRIGGER_COOLDOWN_SECONDS:
+                logging.info(f"Suppressing duplicate connect trigger for {name} ({mac}) (cooldown active).")
+                return
+            self.last_trigger_time[mac] = now
+        t = threading.Thread(
+            target=trigger_app_connect,
+            args=(mac, name, lambda: self.device_connected.get(path, False)),
+            daemon=True,
+        )
+        t.start()
 
     def get_device_info(self, dev_path):
         try:
@@ -103,7 +125,7 @@ class MotoBudsWatcher:
         except Exception:
             return None, None, False
 
-    def on_properties_changed(self, interface, changed, invalidated, path=None):
+    def on_properties_changed(self, interface, changed, invalidated=(), path=None):
         if interface != "org.bluez.Device1" or not path:
             return
 
@@ -120,9 +142,7 @@ class MotoBudsWatcher:
                 self.device_connected[path] = connected
                 if connected and not prev:
                     logging.info(f"Detected connection event for {name} ({mac})")
-                    # Trigger connection in a separate thread so GLib loop isn't blocked
-                    t = threading.Thread(target=trigger_app_connect, args=(mac, name), daemon=True)
-                    t.start()
+                    self._schedule_trigger(path, mac, name)
                 elif not connected and prev:
                     logging.info(f"Detected disconnection event for {name} ({mac})")
 
@@ -140,8 +160,7 @@ class MotoBudsWatcher:
                     self.device_connected[path] = connected
                     if connected and is_moto_buds_device(name, mac):
                         logging.info(f"Moto Buds is already connected on startup: {mac} ({name})")
-                        t = threading.Thread(target=trigger_app_connect, args=(mac, name), daemon=True)
-                        t.start()
+                        self._schedule_trigger(path, mac, name)
         except Exception as e:
             logging.error(f"Error checking initial devices: {e}")
 
@@ -153,6 +172,7 @@ class MotoBudsWatcher:
             self.on_properties_changed,
             signal_name="PropertiesChanged",
             dbus_interface="org.freedesktop.DBus.Properties",
+            arg0="org.bluez.Device1",
             path_keyword="path"
         )
         logging.info("Listening for BlueZ Bluetooth connection events...")

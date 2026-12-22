@@ -13,6 +13,7 @@ import struct
 import time
 import argparse
 import json
+import shlex
 import subprocess
 
 CLASSIC_MAC = "AUTO"
@@ -123,6 +124,9 @@ class MotoBudsController:
         self.sock = None
         self.output_json = output_json
         self.is_daemon = is_daemon
+        self._port_resolved = False
+        self.current_hires = None
+        self._bt_bounce_until = 0.0
         
     def log(self, msg):
         if self.is_daemon:
@@ -130,14 +134,40 @@ class MotoBudsController:
         elif not self.output_json:
             print(msg)
 
+    def _parse_pdus(self, data: bytes):
+        pdus = []
+        offset = 0
+        length = len(data)
+        while offset + 22 <= length:
+            if data[offset:offset+4] != HEAD:
+                offset += 1
+                continue
+            opcode = (data[offset+6] << 8) | data[offset+7]
+            payload_len = data[offset+10] | (data[offset+11] << 8)
+            if offset + 22 + payload_len > length:
+                break
+            payload = data[offset+14:offset+14+payload_len]
+            pdus.append((opcode, payload))
+            offset += 22 + payload_len
+        return pdus
+
+    def _track_incoming_state(self, data: bytes):
+        for opcode, payload in self._parse_pdus(data):
+            if opcode in (0x030C, 0x030D, 0x0311):
+                if len(payload) >= 2:
+                    self.current_hires = payload[1] == 1
+                elif len(payload) == 1:
+                    self.current_hires = payload[0] == 1
+
     def connect(self):
-        # Resolve auto mac/port if needed
-        if self.mac_address in ("AUTO", None, "") or self.port in (16, None):
+        # Resolve auto mac/port only once unless not yet discovered
+        if self.mac_address in ("AUTO", None, "") or (not self._port_resolved and self.port in (16, None)):
             auto_mac, auto_port = discover_moto_device()
             if auto_mac and self.mac_address in ("AUTO", None, ""):
                 self.mac_address = auto_mac
             if auto_port:
                 self.port = auto_port
+                self._port_resolved = True
 
         self.log(f"[*] Connecting to {self.mac_address} on Port {self.port}...")
 
@@ -307,23 +337,41 @@ class MotoBudsController:
         resp = self._send_and_receive(0x0314, bytes([enabled]))
         return resp.hex() if resp else None
 
-    def toggle_hires(self, enabled: int):
+    def toggle_hires(self, enabled: int, only_if_changed: bool = False):
+        target_state = bool(enabled)
+        already_matching = self.current_hires is not None and self.current_hires == target_state
+        if only_if_changed and already_matching:
+            self.log(f"[*] Hi-Res Mode already {enabled}; skipping command and BT bounce.")
+            return None
+
         self.log(f"[*] Setting Hi-Res Mode: {enabled}")
         resp = self._send_and_receive(0x030D, bytes([enabled]))
 
-        # The earbuds will internally reboot to renegotiate the LDAC codec.
-        # We must bounce the adapter unconditionally because in daemon mode, _send_and_receive returns None.
-        if self.mac_address != "127.0.0.1":
-            import subprocess
+        # The earbuds internally reboot to renegotiate the LDAC codec when state changes.
+        # Only bounce Bluetooth on Linux when state actually changed and no bounce is already in progress.
+        now = time.time()
+        should_bounce = (
+            sys.platform == "linux"
+            and self.mac_address not in ("127.0.0.1", "AUTO", None)
+            and not already_matching
+            and now >= self._bt_bounce_until
+        )
+        self.current_hires = target_state
+
+        if should_bounce:
+            self._bt_bounce_until = now + 10.0
+            quoted_mac = shlex.quote(self.mac_address)
             # We use disconnect and connect to force the Linux A2DP stack to renegotiate
             # the codec successfully without taking down the entire bluetooth adapter.
             subprocess.Popen(
-                f"sleep 1 ; bluetoothctl disconnect {self.mac_address} ; sleep 2 ; bluetoothctl connect {self.mac_address}", 
+                f"sleep 1 ; bluetoothctl disconnect {quoted_mac} ; sleep 2 ; bluetoothctl connect {quoted_mac}",
                 shell=True,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL
             )
+        elif already_matching:
+            self.log("[*] Hi-Res Mode already matched device state; skipping BT bounce.")
 
         return resp.hex() if resp else None
 
@@ -400,14 +448,17 @@ def main():
 
     target_mac = args.mac
     target_port = args.port
+    port_resolved = False
     if target_mac in ("AUTO", "54:84:50:92:78:AE", None):
         auto_mac, auto_port = discover_moto_device()
         if auto_mac:
             target_mac = auto_mac
         if auto_port and target_port in (16, None):
             target_port = auto_port
+            port_resolved = True
 
     controller = MotoBudsController(mac_address=target_mac, port=target_port, output_json=args.json, is_daemon=args.daemon)
+    controller._port_resolved = port_resolved
     
     if args.daemon:
         if not controller.connect():
@@ -456,9 +507,12 @@ def main():
                         print(json.dumps({"type": "event", "data": vb_pkt.hex()}), flush=True)
                     elif op == "hires":
                         en = 1 if cmd.get("enabled") else 0
-                        controller.toggle_hires(en)
-                        hires_pkt = controller._create_packet(785, bytes([en]))
-                        print(json.dumps({"type": "event", "data": hires_pkt.hex()}), flush=True)
+                        only_if_changed = bool(cmd.get("onlyIfChanged", False))
+                        skipped = only_if_changed and controller.current_hires is not None and controller.current_hires == bool(en)
+                        controller.toggle_hires(en, only_if_changed=only_if_changed)
+                        if not skipped:
+                            hires_pkt = controller._create_packet(785, bytes([en]))
+                            print(json.dumps({"type": "event", "data": hires_pkt.hex()}), flush=True)
                     elif op == "fit":
                         controller.toggle_fit(cmd.get("enabled"))
                     elif op == "fmd":
@@ -473,18 +527,11 @@ def main():
                         g_pkt = controller._create_packet(0x0105, bytes([eb, gt, fn]))
                         print(json.dumps({"type": "event", "data": g_pkt.hex()}), flush=True)
                     elif op == "sync":
-                        res_anc = controller._send_and_receive(0x0200, b"")
-                        res_hires = controller._send_and_receive(0x030C, b"")
-                        res_game = controller._send_and_receive(0x030E, b"")
-                        res_inear = controller._send_and_receive(0x0402, b"")
-                        res_gestures = controller._send_and_receive(0x0100, b"")
-                        sync_data = {}
-                        if res_anc: sync_data["anc_raw"] = res_anc.hex()
-                        if res_hires: sync_data["hires_raw"] = res_hires.hex()
-                        if res_game: sync_data["game_raw"] = res_game.hex()
-                        if res_inear: sync_data["inear_raw"] = res_inear.hex()
-                        if res_gestures: sync_data["gestures_raw"] = res_gestures.hex()
-                        print(json.dumps({"type": "sync", "data": sync_data}), flush=True)
+                        # In daemon mode, responses arrive asynchronously on the main polling loop.
+                        # Space queries slightly so the earbuds reply cleanly to every opcode.
+                        for sync_op in (0x0200, 0x030C, 0x030E, 0x0313, 0x0402, 0x0100):
+                            controller.send_command(sync_op, b"")
+                            time.sleep(0.05)
                     elif op == "battery":
                         res = controller.read_battery()
                         print(json.dumps({"type": "battery", "data": res}), flush=True)
@@ -518,6 +565,7 @@ def main():
                     break
                 data = controller.sock.recv(1024)
                 if data:
+                    controller._track_incoming_state(data)
                     print(json.dumps({"type": "event", "data": data.hex()}), flush=True)
             except socket.timeout:
                 continue
@@ -584,15 +632,17 @@ def main():
             results["data"]["fmd_response"] = res
 
         if args.sync:
-            # Opcode 512, 780, 782, 1026
+            # Opcode 512, 780, 782, 787, 1026, 256
             res_anc = controller._send_and_receive(0x0200, b"")
             res_hires = controller._send_and_receive(0x030C, b"")
             res_game = controller._send_and_receive(0x030E, b"")
+            res_volboost = controller._send_and_receive(0x0313, b"")
             res_inear = controller._send_and_receive(0x0402, b"")
             res_gestures = controller._send_and_receive(0x0100, b"")
             if res_anc: results["data"]["anc_raw"] = res_anc.hex()
             if res_hires: results["data"]["hires_raw"] = res_hires.hex()
             if res_game: results["data"]["game_raw"] = res_game.hex()
+            if res_volboost: results["data"]["volboost_raw"] = res_volboost.hex()
             if res_inear: results["data"]["inear_raw"] = res_inear.hex()
             if res_gestures: results["data"]["gestures_raw"] = res_gestures.hex()
 

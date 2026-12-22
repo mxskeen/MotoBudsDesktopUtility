@@ -86,57 +86,155 @@ export const saveSettings = (partial: Partial<SavedSettings>) => {
   } catch (e) {}
 };
 
-export const applySavedSettingsToDevice = async () => {
-  const saved = loadSavedSettings();
-  if (!saved || !(window as any).api || !(window as any).api.motoCommand) return;
+export interface ReportedDeviceState {
+  ancMode?: number;
+  gameMode?: boolean;
+  hiRes?: boolean;
+  volBoost?: boolean;
+  inEarFeatureEnabled?: boolean;
+  gestures?: {
+    left: Record<number, number>;
+    right: Record<number, number>;
+  };
+}
+
+let reportedDeviceState: ReportedDeviceState = {};
+let syncWaiters: Array<() => void> = [];
+let applyInFlight = false;
+
+export const resetReportedDeviceState = () => {
+  reportedDeviceState = {};
+};
+
+const notifySyncWaiters = () => {
+  if (
+    reportedDeviceState.ancMode !== undefined &&
+    reportedDeviceState.hiRes !== undefined &&
+    reportedDeviceState.gameMode !== undefined &&
+    reportedDeviceState.volBoost !== undefined &&
+    reportedDeviceState.inEarFeatureEnabled !== undefined &&
+    reportedDeviceState.gestures !== undefined
+  ) {
+    const waiters = syncWaiters;
+    syncWaiters = [];
+    waiters.forEach((resolve) => resolve());
+  }
+};
+
+const waitForDeviceSync = (timeoutMs = 1200): Promise<ReportedDeviceState> => {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve({ ...reportedDeviceState });
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    syncWaiters.push(() => {
+      clearTimeout(timer);
+      finish();
+    });
+    notifySyncWaiters();
+  });
+};
+
+export const syncAndApplySavedSettings = async (options?: {
+  allowHiResChange?: boolean;
+  applyEq?: boolean;
+}) => {
+  const allowHiResChange = options?.allowHiResChange ?? true;
+  const applyEq = options?.applyEq ?? true;
+
+  if (applyInFlight || !(window as any).api || !(window as any).api.motoCommand) return;
+  applyInFlight = true;
 
   try {
-    // 1. ANC Mode
-    if (saved.ancMode !== undefined) {
+    resetReportedDeviceState();
+    await (window as any).api.motoCommand({ op: 'sync' });
+    const reported = await waitForDeviceSync(1200);
+
+    const saved = loadSavedSettings();
+    if (!saved) return;
+
+    // 1. ANC Mode (only if different from reported device state)
+    if (saved.ancMode !== undefined && saved.ancMode !== reported.ancMode) {
       await (window as any).api.motoCommand({ op: 'anc', mode: saved.ancMode });
     }
 
-    // 2. Game Mode
-    if (saved.gameMode !== undefined) {
-      await (window as any).api.motoCommand({ op: 'game', enabled: saved.gameMode ? 1 : 0 });
+    // 2. Game Mode & Hi-Res (mutually exclusive — resolve target pair before sending)
+    let desiredGame = saved.gameMode;
+    let desiredHiRes = saved.hiRes;
+    if (desiredHiRes === true) {
+      desiredGame = false;
+    } else if (desiredGame === true) {
+      desiredHiRes = false;
     }
 
-    // 3. Hi-Res Mode
-    if (saved.hiRes !== undefined) {
-      await (window as any).api.motoCommand({ op: 'hires', enabled: saved.hiRes ? 1 : 0 });
+    if (desiredGame !== undefined && desiredGame !== reported.gameMode) {
+      await (window as any).api.motoCommand({ op: 'game', enabled: desiredGame ? 1 : 0 });
     }
 
-    // 4. Volume Boost
-    if (saved.volBoost !== undefined) {
+    // Only send Hi-Res when device actually reported a different state and bouncing is allowed.
+    // Never trigger a Hi-Res codec bounce on unknown state or during a post-reconnect sync.
+    if (
+      allowHiResChange &&
+      desiredHiRes !== undefined &&
+      reported.hiRes !== undefined &&
+      desiredHiRes !== reported.hiRes
+    ) {
+      await (window as any).api.motoCommand({
+        op: 'hires',
+        enabled: desiredHiRes ? 1 : 0,
+        onlyIfChanged: true,
+      });
+    }
+
+    // 3. Volume Boost (only if different)
+    if (saved.volBoost !== undefined && saved.volBoost !== reported.volBoost) {
       await (window as any).api.motoCommand({ op: 'volboost', enabled: saved.volBoost ? 1 : 0 });
     }
 
-    // 5. In-Ear Detection
-    if (saved.inEarFeatureEnabled !== undefined) {
+    // 4. In-Ear Detection (only if different)
+    if (
+      saved.inEarFeatureEnabled !== undefined &&
+      saved.inEarFeatureEnabled !== reported.inEarFeatureEnabled
+    ) {
       await (window as any).api.motoCommand({ op: 'inear', enabled: saved.inEarFeatureEnabled ? 1 : 0 });
     }
 
-    // 6. Custom EQ
-    if (saved.eqBands && saved.eqBands.length === 10) {
+    // 5. Custom EQ (apply once per initial connection)
+    if (applyEq && saved.eqBands && saved.eqBands.length === 10) {
       await (window as any).api.motoCommand({ op: 'eq', bands: saved.eqBands });
     }
 
-    // 7. Gestures
+    // 6. Gestures (only send entries that differ from reported config)
     if (saved.gestures) {
       if (saved.gestures.left) {
         for (const [gt, fn] of Object.entries(saved.gestures.left)) {
-          await (window as any).api.motoCommand({ op: 'gesture', earbud: 0, gesture: parseInt(gt), func: fn });
+          const gestureId = parseInt(gt);
+          if (reported.gestures?.left?.[gestureId] !== fn) {
+            await (window as any).api.motoCommand({ op: 'gesture', earbud: 0, gesture: gestureId, func: fn });
+          }
         }
       }
       if (saved.gestures.right) {
         for (const [gt, fn] of Object.entries(saved.gestures.right)) {
-          await (window as any).api.motoCommand({ op: 'gesture', earbud: 1, gesture: parseInt(gt), func: fn });
+          const gestureId = parseInt(gt);
+          if (reported.gestures?.right?.[gestureId] !== fn) {
+            await (window as any).api.motoCommand({ op: 'gesture', earbud: 1, gesture: gestureId, func: fn });
+          }
         }
       }
     }
   } catch (e) {
-    console.error("Failed to auto-apply saved settings to device:", e);
+    console.error("Failed to sync/apply saved settings to device:", e);
+  } finally {
+    applyInFlight = false;
   }
+};
+
+export const applySavedSettingsToDevice = async () => {
+  await syncAndApplySavedSettings({ allowHiResChange: true, applyEq: true });
 };
 
 const initialSaved = loadSavedSettings();
@@ -232,6 +330,8 @@ export const useDeviceStore = create<DeviceState>((set, get) => ({
       case 512: // Read ANC mode
       case 516: // ANC changed notification
         if (pdu.payload.length >= 2) {
+          reportedDeviceState.ancMode = pdu.payload[0];
+          notifySyncWaiters();
           return { ancMode: pdu.payload[0], ancSubMode: pdu.payload[1] };
         }
         break;
@@ -242,20 +342,44 @@ export const useDeviceStore = create<DeviceState>((set, get) => ({
       case 780:
       case 781: // Hi-Res
       case 785:
-        if (pdu.payload.length >= 2) return { hiRes: pdu.payload[1] === 1 };
-        else if (pdu.payload.length === 1) return { hiRes: pdu.payload[0] === 1 };
+        if (pdu.payload.length >= 2) {
+          const hiRes = pdu.payload[1] === 1;
+          reportedDeviceState.hiRes = hiRes;
+          notifySyncWaiters();
+          return { hiRes };
+        } else if (pdu.payload.length === 1) {
+          const hiRes = pdu.payload[0] === 1;
+          reportedDeviceState.hiRes = hiRes;
+          notifySyncWaiters();
+          return { hiRes };
+        }
         break;
       case 782:
       case 786: // Game Mode
-        if (pdu.payload.length >= 1) return { gameMode: pdu.payload[0] === 1 || pdu.payload[0] === 0x19 };
+        if (pdu.payload.length >= 1) {
+          const gameMode = pdu.payload[0] === 1 || pdu.payload[0] === 0x19;
+          reportedDeviceState.gameMode = gameMode;
+          notifySyncWaiters();
+          return { gameMode };
+        }
         break;
       case 787:
       case 789: // Volume Booster
-        if (pdu.payload.length >= 1) return { volBoost: pdu.payload[0] === 1 || pdu.payload[0] === 0x1D };
+        if (pdu.payload.length >= 1) {
+          const volBoost = pdu.payload[0] === 1 || pdu.payload[0] === 0x1D;
+          reportedDeviceState.volBoost = volBoost;
+          notifySyncWaiters();
+          return { volBoost };
+        }
         break;
       case 1026:
       case 1027: // Write response
-        if (pdu.payload.length >= 1) return { inEarFeatureEnabled: pdu.payload[0] === 1 };
+        if (pdu.payload.length >= 1) {
+          const inEarFeatureEnabled = pdu.payload[0] === 1;
+          reportedDeviceState.inEarFeatureEnabled = inEarFeatureEnabled;
+          notifySyncWaiters();
+          return { inEarFeatureEnabled };
+        }
         break;
       case 1028:
         if (pdu.payload.length >= 2) {
@@ -296,6 +420,8 @@ export const useDeviceStore = create<DeviceState>((set, get) => ({
            for (let i = 8; i < 16; i += 2) {
               if (pdu.payload[i] !== 0) newGestures.right[pdu.payload[i]] = pdu.payload[i+1];
            }
+           reportedDeviceState.gestures = newGestures;
+           notifySyncWaiters();
            return { gestures: newGestures };
         } else if (pdu.payload.length === 3) {
            const currentGestures = get().gestures;
